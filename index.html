@@ -10,18 +10,9 @@
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
     <link href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&family=Space+Grotesk:wght@500;600;700&display=swap" rel="stylesheet" />
-    <link rel="stylesheet" href="/home.css?v=5" />
+    <link rel="stylesheet" href="/home.css?v=6" />
   </head>
   <body>
-    <header class="home-header">
-      <nav class="home-hotbar" aria-label="Beacon navigation">
-        <a href="/dashboard">Dashboard</a>
-        <a href="/commands/">Commands</a>
-        <a href="https://discord.gg/chWbkz8Gfj" target="_blank" rel="noopener noreferrer">Help</a>
-        <a href="https://status.beacon-bot.site/">Status</a>
-        <a class="home-hotbar__invite" href="https://discord.com/oauth2/authorize?client_id=1529195963787251784&amp;scope=bot%20applications.commands">Invite <span aria-hidden="true">↗</span></a>
-      </nav>
-    </header>
     <main>
       <section class="intro" aria-label="Beacon">
         <svg class="intro__ornaments" viewBox="0 0 1440 700" preserveAspectRatio="xMidYMid slice" fill="none" aria-hidden="true" focusable="false">
@@ -41,7 +32,19 @@
           <path d="m1139 551 104-104m-58 131 97-97" stroke="#d9e8ff" stroke-width="7" stroke-linecap="round" opacity=".27" />
           <path d="m970 313 16-31 16 31 31 16-31 16-16 31-16-31-31-16Z" stroke="#e8f0ff" stroke-width="5" opacity=".27" />
         </svg>
-        <img class="intro__logo" src="/assets/beacon-new-logo.png" alt="Beacon" width="220" height="220" />
+        <div class="launch">
+          <img class="intro__logo" src="/assets/beacon-new-logo.png" alt="Beacon" width="220" height="220" />
+          <span class="launch__kicker">Coming soon</span>
+          <p class="launch__label">Going live in:</p>
+          <!-- Launch date: change data-launch to the real go-live time -->
+          <div class="launch__timer" id="launch-timer" data-launch="2027-01-01T00:00:00+01:00" role="timer" aria-live="off">
+            <span><b data-unit="d">00</b><small>Days</small></span>
+            <span><b data-unit="h">00</b><small>Hours</small></span>
+            <span><b data-unit="m">00</b><small>Minutes</small></span>
+            <span><b data-unit="s">00</b><small>Seconds</small></span>
+          </div>
+          <p class="launch__note">We are currently looking for a sponsor for Beacon. Launch is just around the corner – stay tuned!</p>
+        </div>
       </section>
 
       <div class="wave" aria-hidden="true">
@@ -70,5 +73,21 @@
         <p>© 2026 Beacon. All rights reserved. Beacon is not affiliated with Discord Inc.</p>
       </div>
     </footer>
+    <script>
+      (() => {
+        const timer = document.getElementById("launch-timer");
+        const end = Date.parse(timer.dataset.launch);
+        const units = { d: 86400, h: 3600, m: 60, s: 1 };
+        const tick = () => {
+          let left = Math.max(0, Math.floor((end - Date.now()) / 1000));
+          for (const [unit, size] of Object.entries(units)) {
+            timer.querySelector(`[data-unit="${unit}"]`).textContent = String(Math.floor(left / size)).padStart(2, "0");
+            left %= size;
+          }
+        };
+        tick();
+        setInterval(tick, 1000);
+      })();
+    </script>
   </body>
 </html>
