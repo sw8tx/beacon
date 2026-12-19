@@ -30,6 +30,8 @@ const {
   TextInputStyle,
   ThumbnailBuilder,
   StringSelectMenuBuilder,
+  MediaGalleryBuilder,
+  MediaGalleryItemBuilder,
 } = require("discord.js");
 
 if (typeof dns.setDefaultResultOrder === "function") {
@@ -116,8 +118,9 @@ const client = new Client({
     GatewayIntentBits.GuildMembers,
     GatewayIntentBits.GuildMessages,
     GatewayIntentBits.MessageContent,
+    GatewayIntentBits.GuildMessageReactions,
   ],
-  partials: [Partials.Channel],
+  partials: [Partials.Channel, Partials.Message, Partials.Reaction, Partials.User],
 });
 
 const defaultGuildData = () => ({
@@ -467,6 +470,9 @@ function guildData(guildId) {
   db.guilds[guildId].polls = db.guilds[guildId].polls || {};
   db.guilds[guildId].stickies = db.guilds[guildId].stickies || {};
   db.guilds[guildId].automodRecent = db.guilds[guildId].automodRecent || {};
+  db.guilds[guildId].giveaways = db.guilds[guildId].giveaways || {};
+  db.guilds[guildId].warnings = db.guilds[guildId].warnings || {};
+  for (const key of ["tempbans", "reminders", "afk", "suggestions", "starboardPosts"]) db.guilds[guildId][key] = db.guilds[guildId][key] || {};
   return db.guilds[guildId];
 }
 
@@ -2173,12 +2179,18 @@ function parseDiscordUserId(value) {
 }
 
 function moderationActionTitle(type) {
-  return type === "unban" ? "Unban" : type === "timeout" ? "Timeout" : "Ban";
+  return { unban: "Unban", timeout: "Timeout", untimeout: "Remove timeout", kick: "Kick", tempban: "Tempban", softban: "Softban" }[type] || "Ban";
 }
 
 function moderationDmEmbed(type, guild, reason, duration = 0) {
-  const title = type === "ban" ? "You were banned" : type === "timeout" ? "You were timed out" : "Moderation notice";
-  const detail = type === "timeout" ? `Your timeout lasts **${Math.ceil(duration / 60)} minute(s)**.` : "You can no longer participate in this server.";
+  const title = { ban: "You were banned", tempban: "You were temporarily banned", softban: "You were kicked", timeout: "You were timed out", kick: "You were kicked", warn: "You received a warning" }[type] || "Moderation notice";
+  const detail = {
+    timeout: `Your timeout lasts **${Math.ceil(duration / 60)} minute(s)**.`,
+    kick: "You were removed from the server. You can rejoin with a new invite.",
+    softban: "You were removed from the server and your recent messages were deleted. You can rejoin with a new invite.",
+    tempban: `Your ban ends automatically in **${formatDuration(duration)}**.`,
+    warn: `This is warning **#${duration}** on your record in this server. Please follow the server rules.`,
+  }[type] || "You can no longer participate in this server.";
   const icon = guild.iconURL({ extension: "png", size: 128 });
   const embed = new EmbedBuilder().setColor(type === "ban" ? Colors.Red : BRAND_COLOR).setAuthor({ name: "Beacon Moderation", iconURL: BRAND_THUMBNAIL_URL }).setTitle(title).setDescription(`A moderator took action in **${guild.name}**.\n\n${detail}\n**Reason:** ${String(reason || "No reason provided.").slice(0, 500)}`).setFooter({ text: "Beacon · Community OS" }).setTimestamp();
   if (icon) embed.setThumbnail(icon);
@@ -2213,17 +2225,20 @@ function moderationConfirmContainer(action) {
     `**Reason**\n${action.reason || "No reason provided."}`,
   ];
 
-  if (action.type === "ban") {
+  if (action.type === "tempban") {
+    details.push(`**Ban length**\n${formatDuration(action.duration)}`);
+  }
+  if (["ban", "tempban", "softban"].includes(action.type)) {
     details.push(`**Delete messages**\n${action.deleteMessageDays} day(s)`);
   }
   if (action.type === "timeout") {
     details.push(`**Duration**\n${Math.ceil(action.duration / 60)} minute(s)`);
   }
-  if (action.type === "ban" || action.type === "timeout") {
+  if (["ban", "tempban", "softban", "timeout", "kick"].includes(action.type)) {
     details.push(`**DM notification**\n${action.dmNotify ? "Enabled" : "Disabled"}`);
   }
   return new ContainerBuilder()
-    .setAccentColor(action.type === "ban" ? Colors.Red : BRAND_COLOR)
+    .setAccentColor(["ban", "tempban", "softban"].includes(action.type) ? Colors.Red : BRAND_COLOR)
     .addTextDisplayComponents(
       new TextDisplayBuilder().setContent(`## Confirm ${title}\n${details.join("\n\n")}`)
     )
@@ -2241,8 +2256,9 @@ function moderationResultContainer(title, description, success = true) {
 }
 
 async function ensureModerationPermissions(interaction, type = "ban") {
-  const permission = type === "timeout" ? PermissionFlagsBits.ModerateMembers : PermissionFlagsBits.BanMembers;
-  const label = type === "timeout" ? "Moderate Members" : "Ban Members";
+  const [permission, label] = type === "kick" ? [PermissionFlagsBits.KickMembers, "Kick Members"]
+    : ["timeout", "untimeout", "warn"].includes(type) ? [PermissionFlagsBits.ModerateMembers, "Moderate Members"]
+    : [PermissionFlagsBits.BanMembers, "Ban Members"];
   if (!interaction.memberPermissions?.has(permission)) {
     await interaction.reply({
       components: [moderationResultContainer("Permission missing", `You need **${label}** to use this command.`, false)],
@@ -2287,7 +2303,7 @@ async function prepareModerationAction(interaction, type, targetId, reason, dele
     return;
   }
 
-  if (type === "ban") {
+  if (["ban", "tempban", "softban"].includes(type)) {
     const member = await interaction.guild.members.fetch(targetId).catch(() => null);
     if (member && !member.bannable) {
       await interaction.reply({
@@ -2304,6 +2320,18 @@ async function prepareModerationAction(interaction, type, targetId, reason, dele
       return;
     }
   }
+  if (type === "kick" || type === "untimeout") {
+    const member = await interaction.guild.members.fetch(targetId).catch(() => null);
+    const problem = !member ? "That user is not a member of this server."
+      : type === "kick" && !member.kickable ? "That member is above Beacon in the role hierarchy or cannot be kicked."
+      : type === "untimeout" && !member.moderatable ? "That member is above Beacon in the role hierarchy or cannot be moderated."
+      : type === "untimeout" && !member.isCommunicationDisabled() ? "That member is not timed out."
+      : null;
+    if (problem) {
+      await interaction.reply({ components: [moderationResultContainer(`Cannot ${moderationActionTitle(type).toLowerCase()}`, problem, false)], flags: MessageFlags.IsComponentsV2 | MessageFlags.Ephemeral });
+      return;
+    }
+  }
 
   const id = moderationActionId();
   const action = {
@@ -2314,7 +2342,7 @@ async function prepareModerationAction(interaction, type, targetId, reason, dele
     targetId,
     reason: String(reason || "No reason provided.").slice(0, 512),
     deleteMessageDays: Math.max(0, Math.min(7, Number(deleteMessageDays) || 0)),
-    duration: Math.max(10, Math.min(2419200, Number(duration) || 600)),
+    duration: Math.max(10, Math.min(type === "tempban" ? 365 * 86400 : 2419200, Number(duration) || 600)),
     dmNotify: dmNotify !== false,
     createdAt: Date.now(),
   };
@@ -2406,7 +2434,50 @@ async function confirmModerationAction(interaction, id) {
       return;
     }
 
+    if (action.type === "tempban" || action.type === "softban") {
+      // DM first: after the ban the bot may no longer share a server with the user.
+      if (action.dmNotify) await sendModerationDm(action.targetId, interaction.guild, action.type, action.reason, action.duration);
+      await interaction.guild.members.ban(action.targetId, { reason: action.reason, deleteMessageSeconds: action.deleteMessageDays * 86400 });
+      if (action.type === "softban") {
+        await interaction.guild.members.unban(action.targetId, "Softban: immediate unban");
+        await interaction.editReply({ components: [moderationResultContainer("User softbanned", `<@${action.targetId}> was removed and their messages from the last ${action.deleteMessageDays} day(s) were deleted. They can rejoin.\nReason: ${action.reason}`)], flags: MessageFlags.IsComponentsV2 | MessageFlags.Ephemeral });
+        await log(interaction.guild, "User softbanned", `${interaction.user.tag} softbanned ${action.targetId}. Reason: ${action.reason}`);
+        return;
+      }
+      const data = guildData(interaction.guild.id);
+      data.tempbans[action.targetId] = { until: Date.now() + action.duration * 1000, reason: action.reason, moderatorId: interaction.user.id };
+      saveData();
+      scheduleTempban(interaction.guild, action.targetId);
+      await interaction.editReply({ components: [moderationResultContainer("User tempbanned", `<@${action.targetId}> is banned until <t:${unix(data.tempbans[action.targetId].until)}:f>.\nReason: ${action.reason}`)], flags: MessageFlags.IsComponentsV2 | MessageFlags.Ephemeral });
+      await log(interaction.guild, "User tempbanned", `${interaction.user.tag} tempbanned ${action.targetId} for ${formatDuration(action.duration)}. Reason: ${action.reason}`);
+      return;
+    }
+
+    if (action.type === "kick") {
+      const member = await interaction.guild.members.fetch(action.targetId);
+      // DM first: after the kick the bot may no longer share a server with the user.
+      if (action.dmNotify) await sendModerationDm(action.targetId, interaction.guild, "kick", action.reason);
+      await member.kick(action.reason);
+      await interaction.editReply({ components: [moderationResultContainer("User kicked", `<@${action.targetId}> was kicked.\nReason: ${action.reason}`)], flags: MessageFlags.IsComponentsV2 | MessageFlags.Ephemeral });
+      await log(interaction.guild, "User kicked", `${interaction.user.tag} kicked ${action.targetId}. Reason: ${action.reason}`);
+      return;
+    }
+
+    if (action.type === "untimeout") {
+      const member = await interaction.guild.members.fetch(action.targetId);
+      await member.timeout(null, action.reason);
+      await interaction.editReply({ components: [moderationResultContainer("Timeout removed", `<@${action.targetId}> can talk again.\nReason: ${action.reason}`)], flags: MessageFlags.IsComponentsV2 | MessageFlags.Ephemeral });
+      await log(interaction.guild, "Timeout removed", `${interaction.user.tag} removed the timeout of ${action.targetId}. Reason: ${action.reason}`);
+      return;
+    }
+
     await interaction.guild.members.unban(action.targetId, action.reason);
+    const unbanData = guildData(interaction.guild.id);
+    if (unbanData.tempbans[action.targetId]) {
+      delete unbanData.tempbans[action.targetId];
+      cancelTask(`tempban:${interaction.guild.id}:${action.targetId}`);
+      saveData();
+    }
     await interaction.editReply({
       components: [moderationResultContainer("User unbanned", `<@${action.targetId}> was unbanned.\nReason: ${action.reason}`)],
       flags: MessageFlags.IsComponentsV2 | MessageFlags.Ephemeral,
@@ -2442,6 +2513,972 @@ async function cancelModerationAction(interaction, id) {
     components: [moderationResultContainer("Action cancelled", "No moderation action was performed.", false)],
     flags: MessageFlags.IsComponentsV2 | MessageFlags.Ephemeral,
   });
+}
+
+async function kickCommand(interaction) {
+  const user = interaction.options.getUser("user", true);
+  const reason = interaction.options.getString("reason") || `Kicked by ${interaction.user.tag}`;
+  await prepareModerationAction(interaction, "kick", user.id, reason, 0, 0, interaction.options.getBoolean("dm"));
+}
+
+async function untimeoutCommand(interaction) {
+  const user = interaction.options.getUser("user", true);
+  const reason = interaction.options.getString("reason") || `Timeout removed by ${interaction.user.tag}`;
+  await prepareModerationAction(interaction, "untimeout", user.id, reason, 0);
+}
+
+function modReply(interaction, title, body, success = true) {
+  return interaction.reply({ components: [moderationResultContainer(title, body, success)], flags: MessageFlags.IsComponentsV2 | MessageFlags.Ephemeral });
+}
+
+async function warnCommand(interaction, data) {
+  if (!await ensureModerationPermissions(interaction, "warn")) return;
+  const user = interaction.options.getUser("user", true);
+  const reason = interaction.options.getString("reason", true).slice(0, 500);
+  if (user.bot || user.id === interaction.user.id) return modReply(interaction, "Action blocked", "You cannot warn bots or yourself.", false);
+  const list = data.warnings[user.id] = data.warnings[user.id] || [];
+  const warning = { id: moderationActionId().slice(-6), reason, moderatorId: interaction.user.id, at: new Date().toISOString() };
+  list.push(warning);
+  saveData();
+  await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+  const dmSent = interaction.options.getBoolean("dm") !== false && await sendModerationDm(user.id, interaction.guild, "warn", reason, list.length);
+  const punishment = await applyWarnPunishment(interaction.guild, user.id, list.length, data);
+  await interaction.editReply({ components: [moderationResultContainer("User warned", `<@${user.id}> now has **${list.length}** warning(s).\nReason: ${reason}\nWarning ID: \`${warning.id}\`${dmSent ? "\nDM sent." : ""}${punishment ? `\n\n${punishment}` : ""}`)], flags: MessageFlags.IsComponentsV2 });
+  await log(interaction.guild, "User warned", `${interaction.user.tag} warned ${user.tag} (${user.id}). Total: ${list.length}. Reason: ${reason}`);
+}
+
+async function warningsCommand(interaction, data) {
+  if (!await ensureModerationPermissions(interaction, "warn")) return;
+  const user = interaction.options.getUser("user", true);
+  const list = data.warnings[user.id] || [];
+  if (!list.length) return modReply(interaction, `Warnings for ${user.username}`, "This user has no warnings.");
+  const lines = list.slice(-15).reverse().map((w) => `\`${w.id}\` · <t:${Math.floor(new Date(w.at).getTime() / 1000)}:R> · by <@${w.moderatorId}>\n${w.reason}`);
+  await modReply(interaction, `Warnings for ${user.username} (${list.length})`, lines.join("\n\n").slice(0, 3800));
+}
+
+async function warnClearCommand(interaction, data) {
+  if (!await ensureModerationPermissions(interaction, "warn")) return;
+  const user = interaction.options.getUser("user", true);
+  const warnId = interaction.options.getString("warn_id");
+  const list = data.warnings[user.id] || [];
+  if (!list.length) return modReply(interaction, "Nothing to clear", "This user has no warnings.", false);
+  if (warnId) {
+    const remaining = list.filter((w) => w.id !== warnId.trim());
+    if (remaining.length === list.length) return modReply(interaction, "Warning not found", `No warning \`${warnId}\` exists for <@${user.id}>.`, false);
+    data.warnings[user.id] = remaining;
+  } else {
+    delete data.warnings[user.id];
+  }
+  saveData();
+  const removed = warnId ? `warning \`${warnId}\`` : `all ${list.length} warning(s)`;
+  await modReply(interaction, "Warnings cleared", `Removed ${removed} from <@${user.id}>.`);
+  await log(interaction.guild, "Warnings cleared", `${interaction.user.tag} removed ${removed} from ${user.tag} (${user.id}).`);
+}
+
+async function lockCommand(interaction, locked) {
+  const channel = interaction.options.getChannel("channel") || interaction.channel;
+  const reason = interaction.options.getString("reason") || `${locked ? "Locked" : "Unlocked"} by ${interaction.user.tag}`;
+  try {
+    await channel.permissionOverwrites.edit(interaction.guild.roles.everyone, { SendMessages: locked ? false : null }, { reason });
+  } catch (err) {
+    return modReply(interaction, "Action failed", `Beacon needs **Manage Channels** in ${channel}.\n${err?.message || ""}`, false);
+  }
+  {
+    await channel.send({ components: [v2Notice(locked ? "🔒 Channel locked" : "🔓 Channel unlocked", locked ? `Only staff can write here for now.\nReason: ${reason}` : "Everyone can write here again.")], flags: MessageFlags.IsComponentsV2 }).catch(() => null);
+  }
+  await modReply(interaction, locked ? "Channel locked" : "Channel unlocked", `${channel} is now ${locked ? "locked" : "unlocked"}.`);
+  await log(interaction.guild, locked ? "Channel locked" : "Channel unlocked", `${interaction.user.tag} ${locked ? "locked" : "unlocked"} #${channel.name}. Reason: ${reason}`);
+}
+
+async function slowmodeCommand(interaction) {
+  const channel = interaction.options.getChannel("channel") || interaction.channel;
+  const seconds = interaction.options.getInteger("seconds", true);
+  try {
+    await channel.setRateLimitPerUser(seconds, `Slowmode set by ${interaction.user.tag}`);
+  } catch (err) {
+    return modReply(interaction, "Action failed", `Beacon needs **Manage Channels** in ${channel}.\n${err?.message || ""}`, false);
+  }
+  await modReply(interaction, "Slowmode updated", seconds ? `${channel} now has a **${seconds}s** slowmode.` : `Slowmode in ${channel} is off.`);
+  await log(interaction.guild, "Slowmode updated", `${interaction.user.tag} set slowmode in #${channel.name} to ${seconds}s.`);
+}
+
+async function sayCommand(interaction) {
+  const channel = interaction.options.getChannel("channel") || interaction.channel;
+  // Slash options are single-line, so "\n" in the text becomes a real line break.
+  const text = interaction.options.getString("message", true).replace(/\\n/g, "\n");
+  const ping = interaction.options.getBoolean("ping") === true;
+  const canPingEveryone = interaction.memberPermissions?.has(PermissionFlagsBits.MentionEveryone);
+  const allowedMentions = { parse: ping ? ["users", "roles", ...(canPingEveryone ? ["everyone"] : [])] : [] };
+  const sent = await channel.send({ content: text, allowedMentions }).catch(() => null);
+  if (!sent) return modReply(interaction, "Could not send", `Beacon cannot send messages in ${channel}.`, false);
+  await modReply(interaction, "Message sent", `Sent in ${channel}. [Jump to message](${sent.url})`);
+  await log(interaction.guild, "Say used", `${interaction.user.tag} sent a message as Beacon in #${channel.name}: ${text.slice(0, 200)}`);
+}
+
+// ---------- Giveaways ----------
+
+const giveawayTimers = new Map();
+const giveawayRefreshTimers = new Map();
+const MAX_TIMER_MS = 2_147_483_647;
+const GIVEAWAY_COLOR = 0xff3d7f;
+
+function parseDuration(input) {
+  const text = String(input || "").toLowerCase().replace(/\s+/g, "");
+  if (!/^(\d+[smhdw])+$/.test(text)) return null;
+  const units = { s: 1, m: 60, h: 3600, d: 86400, w: 604800 };
+  let seconds = 0;
+  for (const [, value, unit] of text.matchAll(/(\d+)([smhdw])/g)) seconds += Number(value) * units[unit];
+  return seconds;
+}
+
+function formatDuration(totalSeconds) {
+  let rest = Math.max(0, Math.round(totalSeconds));
+  const parts = [];
+  for (const [unit, size] of [["d", 86400], ["h", 3600], ["m", 60], ["s", 1]]) {
+    if (rest >= size) { parts.push(`${Math.floor(rest / size)}${unit}`); rest %= size; }
+  }
+  return parts.slice(0, 2).join(" ") || "0s";
+}
+
+function isGiveawayActive(gw) {
+  return gw.status === "open" || gw.status === "paused";
+}
+
+function giveawayContainer(gw) {
+  const endUnix = Math.floor(new Date(gw.endsAt).getTime() / 1000);
+  const requirements = [
+    gw.requiredRoleId && `• Role <@&${gw.requiredRoleId}> required`,
+    gw.minAccountAgeDays && `• Account older than **${gw.minAccountAgeDays} days**`,
+    gw.bonusRoleId && `• <@&${gw.bonusRoleId}> gets **2x** entries`,
+  ].filter(Boolean);
+  const state = gw.status === "open"
+    ? `**Ends:** <t:${endUnix}:R> (<t:${endUnix}:f>)`
+    : gw.status === "paused"
+      ? `**⏸️ Paused** · ${formatDuration(gw.pausedRemainingMs / 1000)} left when resumed`
+    : gw.status === "cancelled"
+      ? "**Giveaway cancelled**"
+      : `**Ended:** <t:${endUnix}:R>\n**Winner${gw.winners.length === 1 ? "" : "s"}:** ${gw.winners.length ? gw.winners.map((id) => `<@${id}>`).join(", ") : "No valid entries"}`;
+  const body = new TextDisplayBuilder().setContent([
+    `# 🎉 ${gw.prize}`,
+    gw.description || "",
+    "",
+    state,
+    `**Hosted by:** <@${gw.hostId}>`,
+    `**Winners:** ${gw.winnerCount} · **Entries:** ${gw.entries.length}`,
+    requirements.length ? `\n**Requirements**\n${requirements.join("\n")}` : "",
+  ].filter((line) => line !== null).join("\n").replace(/\n{3,}/g, "\n\n"));
+  const container = new ContainerBuilder().setAccentColor({ open: GIVEAWAY_COLOR, paused: 0xffb800 }[gw.status] || 0x5c5f66);
+  if (gw.thumbnail) {
+    container.addSectionComponents(new SectionBuilder().addTextDisplayComponents(body)
+      .setThumbnailAccessory(new ThumbnailBuilder().setURL(gw.thumbnail).setDescription(gw.prize.slice(0, 100))));
+  } else {
+    container.addTextDisplayComponents(body);
+  }
+  return container
+    .addSeparatorComponents(new SeparatorBuilder().setDivider(true))
+    .addActionRowComponents(new ActionRowBuilder().addComponents(
+      new ButtonBuilder().setCustomId(`giveaway_join:${gw.id}`).setLabel({ open: "🎉 Join / Leave", paused: "⏸️ Paused" }[gw.status] || "Giveaway ended").setStyle(ButtonStyle.Success).setDisabled(gw.status !== "open")
+    ))
+    .addTextDisplayComponents(new TextDisplayBuilder().setContent(`-# Giveaway ID: ${gw.id} · Click again to leave.`));
+}
+
+async function giveawayMessage(guild, gw) {
+  const channel = guild.channels.cache.get(gw.channelId);
+  return channel?.messages.fetch(gw.messageId).catch(() => null) || null;
+}
+
+async function refreshGiveawayMessage(guild, gw) {
+  const message = await giveawayMessage(guild, gw);
+  await message?.edit({ components: [giveawayContainer(gw)], flags: MessageFlags.IsComponentsV2 }).catch(() => null);
+  return message;
+}
+
+// Busy giveaways get many clicks; edit the public message at most every 5s.
+function queueGiveawayRefresh(guild, gw) {
+  if (giveawayRefreshTimers.has(gw.id)) return;
+  const timer = setTimeout(() => {
+    giveawayRefreshTimers.delete(gw.id);
+    refreshGiveawayMessage(guild, gw);
+  }, 5_000);
+  timer.unref?.();
+  giveawayRefreshTimers.set(gw.id, timer);
+}
+
+function scheduleGiveaway(guild, gw) {
+  clearTimeout(giveawayTimers.get(gw.id));
+  const delay = new Date(gw.endsAt).getTime() - Date.now();
+  // setTimeout overflows past ~24.8 days, so long giveaways re-arm in chunks.
+  const timer = setTimeout(() => {
+    giveawayTimers.delete(gw.id);
+    if (gw.status !== "open") return;
+    if (new Date(gw.endsAt).getTime() > Date.now() + 1000) return scheduleGiveaway(guild, gw);
+    endGiveaway(guild, gw).catch((err) => console.error(`[giveaway] Failed to end ${gw.id}: ${err.message}`));
+  }, Math.max(0, Math.min(delay, MAX_TIMER_MS)));
+  timer.unref?.();
+  giveawayTimers.set(gw.id, timer);
+}
+
+function scheduleExistingGiveaways() {
+  for (const guild of client.guilds.cache.values()) {
+    for (const gw of Object.values(guildData(guild.id).giveaways)) if (gw.status === "open") scheduleGiveaway(guild, gw);
+  }
+}
+
+// Weighted draw: bonus-role entrants appear twice in the pool. Winners must still be in the server.
+async function drawGiveawayWinners(guild, gw, count, exclude = []) {
+  const excluded = new Set(exclude);
+  const pool = [...gw.entries, ...gw.bonusEntries.filter((id) => gw.entries.includes(id))].filter((id) => !excluded.has(id));
+  const winners = [];
+  while (winners.length < count && pool.length) {
+    const id = pool.splice(Math.floor(Math.random() * pool.length), 1)[0];
+    if (winners.includes(id)) continue;
+    if (await guild.members.fetch(id).catch(() => null)) winners.push(id);
+  }
+  return winners;
+}
+
+async function announceGiveawayWinners(guild, gw, winners, reroll = false) {
+  const message = await giveawayMessage(guild, gw);
+  const channel = guild.channels.cache.get(gw.channelId);
+  const text = winners.length
+    ? `🎉 ${reroll ? "New winner" : "Congratulations"} ${winners.map((id) => `<@${id}>`).join(", ")}! You won **${gw.prize}**.\nHosted by <@${gw.hostId}>.`
+    : `No valid entries for **${gw.prize}**, so nobody won.`;
+  const payload = { components: [v2Notice(reroll ? "Giveaway rerolled" : "Giveaway ended", text, GIVEAWAY_COLOR)], flags: MessageFlags.IsComponentsV2, allowedMentions: { users: winners } };
+  await (message ? message.reply(payload) : channel?.send(payload))?.catch(() => null);
+  for (const id of winners) {
+    const user = await client.users.fetch(id).catch(() => null);
+    await user?.send({ components: [v2Notice("You won a giveaway! 🎉", `You won **${gw.prize}** in **${guild.name}**.\nContact <@${gw.hostId}> to claim your prize.${message ? `\n[Jump to giveaway](${message.url})` : ""}`, GIVEAWAY_COLOR)], flags: MessageFlags.IsComponentsV2 }).catch(() => null);
+  }
+}
+
+async function endGiveaway(guild, gw) {
+  if (!isGiveawayActive(gw)) return;
+  gw.status = "ended";
+  gw.endsAt = new Date(Math.min(Date.now(), new Date(gw.endsAt).getTime())).toISOString();
+  clearTimeout(giveawayTimers.get(gw.id));
+  giveawayTimers.delete(gw.id);
+  gw.winners = await drawGiveawayWinners(guild, gw, gw.winnerCount);
+  saveData();
+  await refreshGiveawayMessage(guild, gw);
+  await announceGiveawayWinners(guild, gw, gw.winners);
+  await log(guild, "Giveaway ended", `Giveaway ${gw.id} (${gw.prize}) ended with ${gw.entries.length} entries. Winners: ${gw.winners.join(", ") || "none"}.`);
+}
+
+function findGiveaway(interaction, data) {
+  const id = interaction.options.getString("giveaway_id", true).trim();
+  return data.giveaways[id] || Object.values(data.giveaways).find((gw) => gw.messageId === id) || null;
+}
+
+async function giveawayStart(interaction, data) {
+  const seconds = parseDuration(interaction.options.getString("duration", true));
+  if (!seconds || seconds < 30 || seconds > 60 * 86400) {
+    return modReply(interaction, "Invalid duration", "Use a duration like `30m`, `2h`, `1d12h` or `1w`. Minimum 30s, maximum 60 days.", false);
+  }
+  const thumbnail = interaction.options.getString("thumbnail") || "";
+  if (thumbnail && !/^https:\/\//i.test(thumbnail)) return modReply(interaction, "Invalid thumbnail", "The thumbnail must be an HTTPS image URL.", false);
+  const channel = interaction.options.getChannel("channel") || interaction.channel;
+  const id = `gw_${Date.now().toString(36)}${Math.random().toString(36).slice(2, 5)}`;
+  const gw = {
+    id,
+    prize: interaction.options.getString("prize", true).slice(0, 200),
+    description: (interaction.options.getString("description") || "").slice(0, 1000),
+    thumbnail,
+    winnerCount: interaction.options.getInteger("winners") || 1,
+    requiredRoleId: interaction.options.getRole("required_role")?.id || null,
+    bonusRoleId: interaction.options.getRole("bonus_role")?.id || null,
+    minAccountAgeDays: interaction.options.getInteger("min_account_age") || 0,
+    hostId: interaction.user.id,
+    channelId: channel.id,
+    messageId: null,
+    entries: [],
+    bonusEntries: [],
+    winners: [],
+    status: "open",
+    createdAt: new Date().toISOString(),
+    endsAt: new Date(Date.now() + seconds * 1000).toISOString(),
+  };
+  const message = await channel.send({ components: [giveawayContainer(gw)], flags: MessageFlags.IsComponentsV2 }).catch(() => null);
+  if (!message) return modReply(interaction, "Could not post giveaway", `Beacon cannot send messages in ${channel}.`, false);
+  gw.messageId = message.id;
+  data.giveaways[id] = gw;
+  saveData();
+  scheduleGiveaway(interaction.guild, gw);
+  await modReply(interaction, "Giveaway started", `**${gw.prize}** is live in ${channel}.\nID: \`${id}\``);
+  await log(interaction.guild, "Giveaway started", `${interaction.user.tag} started giveaway ${id} (${gw.prize}) in #${channel.name}.`);
+}
+
+async function giveawayCommand(interaction, data) {
+  const sub = interaction.options.getSubcommand();
+  if (sub === "start") return giveawayStart(interaction, data);
+
+  if (sub === "list") {
+    const active = Object.values(data.giveaways).filter(isGiveawayActive);
+    if (!active.length) return modReply(interaction, "Active giveaways", "There are no running giveaways.");
+    const lines = active.map((gw) => `\`${gw.id}\` · **${gw.prize}** · <#${gw.channelId}> · ${gw.entries.length} entries · ${gw.status === "paused" ? "⏸️ paused" : `ends <t:${Math.floor(new Date(gw.endsAt).getTime() / 1000)}:R>`}`);
+    return modReply(interaction, `Active giveaways (${active.length})`, lines.join("\n").slice(0, 3800));
+  }
+
+  const gw = findGiveaway(interaction, data);
+  if (!gw) return modReply(interaction, "Giveaway not found", "Check the giveaway ID in the footer of the giveaway message.", false);
+
+  if (sub === "end") {
+    if (!isGiveawayActive(gw)) return modReply(interaction, "Already finished", "This giveaway is not running anymore.", false);
+    await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+    await endGiveaway(interaction.guild, gw);
+    return interaction.editReply({ components: [moderationResultContainer("Giveaway ended", `**${gw.prize}** was ended early.`)], flags: MessageFlags.IsComponentsV2 });
+  }
+
+  if (sub === "reroll") {
+    if (gw.status !== "ended") return modReply(interaction, "Cannot reroll", "Only ended giveaways can be rerolled.", false);
+    await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+    const count = interaction.options.getInteger("winners") || 1;
+    const winners = await drawGiveawayWinners(interaction.guild, gw, count, gw.winners);
+    gw.winners.push(...winners);
+    saveData();
+    await refreshGiveawayMessage(interaction.guild, gw);
+    await announceGiveawayWinners(interaction.guild, gw, winners, true);
+    await log(interaction.guild, "Giveaway rerolled", `${interaction.user.tag} rerolled ${gw.id}. New winners: ${winners.join(", ") || "none"}.`);
+    return interaction.editReply({ components: [moderationResultContainer("Giveaway rerolled", winners.length ? `New winner(s): ${winners.map((id) => `<@${id}>`).join(", ")}` : "No eligible entries left.", Boolean(winners.length))], flags: MessageFlags.IsComponentsV2 });
+  }
+
+  if (sub === "cancel") {
+    if (!isGiveawayActive(gw)) return modReply(interaction, "Already finished", "This giveaway is not running anymore.", false);
+    gw.status = "cancelled";
+    clearTimeout(giveawayTimers.get(gw.id));
+    giveawayTimers.delete(gw.id);
+    saveData();
+    await refreshGiveawayMessage(interaction.guild, gw);
+    await log(interaction.guild, "Giveaway cancelled", `${interaction.user.tag} cancelled giveaway ${gw.id} (${gw.prize}).`);
+    return modReply(interaction, "Giveaway cancelled", `**${gw.prize}** was cancelled. Nobody wins.`);
+  }
+
+  if (sub === "edit") return giveawayEdit(interaction, gw);
+
+  if (sub === "pause") {
+    if (gw.status !== "open") return modReply(interaction, "Cannot pause", "Only running giveaways can be paused.", false);
+    gw.status = "paused";
+    gw.pausedRemainingMs = Math.max(0, new Date(gw.endsAt).getTime() - Date.now());
+    clearTimeout(giveawayTimers.get(gw.id));
+    giveawayTimers.delete(gw.id);
+    saveData();
+    await refreshGiveawayMessage(interaction.guild, gw);
+    await log(interaction.guild, "Giveaway paused", `${interaction.user.tag} paused giveaway ${gw.id} (${gw.prize}).`);
+    return modReply(interaction, "Giveaway paused", `**${gw.prize}** is paused with ${formatDuration(gw.pausedRemainingMs / 1000)} left. Nobody can join until you use \`/giveaway resume\`.`);
+  }
+
+  if (sub === "resume") {
+    if (gw.status !== "paused") return modReply(interaction, "Cannot resume", "This giveaway is not paused.", false);
+    gw.status = "open";
+    gw.endsAt = new Date(Date.now() + (gw.pausedRemainingMs || 0)).toISOString();
+    delete gw.pausedRemainingMs;
+    saveData();
+    scheduleGiveaway(interaction.guild, gw);
+    await refreshGiveawayMessage(interaction.guild, gw);
+    await log(interaction.guild, "Giveaway resumed", `${interaction.user.tag} resumed giveaway ${gw.id} (${gw.prize}).`);
+    return modReply(interaction, "Giveaway resumed", `**${gw.prize}** is running again and ends <t:${Math.floor(new Date(gw.endsAt).getTime() / 1000)}:R>.`);
+  }
+
+  if (sub === "delete") {
+    clearTimeout(giveawayTimers.get(gw.id));
+    giveawayTimers.delete(gw.id);
+    const message = await giveawayMessage(interaction.guild, gw);
+    await message?.delete().catch(() => null);
+    delete data.giveaways[gw.id];
+    saveData();
+    await log(interaction.guild, "Giveaway deleted", `${interaction.user.tag} deleted giveaway ${gw.id} (${gw.prize}).`);
+    return modReply(interaction, "Giveaway deleted", `**${gw.prize}** and its message were deleted.`);
+  }
+
+  if (sub === "entries") {
+    const preview = gw.entries.slice(-40).map((id) => `<@${id}>`).join(" ");
+    return modReply(interaction, `Entries for ${gw.prize}`, `**${gw.entries.length}** entries (${gw.bonusEntries.filter((id) => gw.entries.includes(id)).length} with bonus).\n\n${preview || "No entries yet."}`.slice(0, 3800));
+  }
+}
+
+async function giveawayEdit(interaction, gw) {
+  if (!isGiveawayActive(gw)) return modReply(interaction, "Cannot edit", "Only running or paused giveaways can be edited.", false);
+  const opt = interaction.options;
+  const changes = [];
+
+  const durationText = opt.getString("duration");
+  const addTimeText = opt.getString("add_time");
+  for (const [text, label] of [[durationText, "duration"], [addTimeText, "add_time"]]) {
+    if (text && !parseDuration(text)) return modReply(interaction, "Invalid time", `\`${label}\` must look like \`30m\`, \`2h\`, \`1d12h\` or \`1w\`.`, false);
+  }
+  const thumbnail = opt.getString("thumbnail");
+  if (thumbnail && thumbnail !== "none" && !/^https:\/\//i.test(thumbnail)) return modReply(interaction, "Invalid thumbnail", "Use an HTTPS image URL, or `none` to remove it.", false);
+
+  // Remaining time is either from now (duration) or added on top (add_time); paused giveaways keep it frozen.
+  if (durationText || addTimeText) {
+    const remainingMs = gw.status === "paused" ? gw.pausedRemainingMs : new Date(gw.endsAt).getTime() - Date.now();
+    const newRemainingMs = durationText ? parseDuration(durationText) * 1000 : remainingMs + parseDuration(addTimeText) * 1000;
+    if (newRemainingMs < 30_000 || newRemainingMs > 60 * 86_400_000) return modReply(interaction, "Invalid time", "The remaining time must be between 30 seconds and 60 days.", false);
+    if (gw.status === "paused") gw.pausedRemainingMs = newRemainingMs;
+    else gw.endsAt = new Date(Date.now() + newRemainingMs).toISOString();
+    changes.push(`time left: ${formatDuration(newRemainingMs / 1000)}`);
+  }
+
+  const prize = opt.getString("prize");
+  if (prize) { gw.prize = prize.slice(0, 200); changes.push("prize"); }
+  const description = opt.getString("description");
+  if (description) { gw.description = description === "none" ? "" : description.slice(0, 1000); changes.push("description"); }
+  const winners = opt.getInteger("winners");
+  if (winners) { gw.winnerCount = winners; changes.push(`winners: ${winners}`); }
+  if (thumbnail) { gw.thumbnail = thumbnail === "none" ? "" : thumbnail; changes.push("thumbnail"); }
+  const requiredRole = opt.getRole("required_role");
+  if (requiredRole) { gw.requiredRoleId = requiredRole.id; changes.push(`required role: ${requiredRole}`); }
+  const bonusRole = opt.getRole("bonus_role");
+  if (bonusRole) {
+    gw.bonusRoleId = bonusRole.id;
+    // Re-check who already joined, so the bonus always matches the current role.
+    const members = await Promise.all(gw.entries.map((id) => interaction.guild.members.fetch(id).catch(() => null)));
+    gw.bonusEntries = members.filter((m) => m?.roles.cache.has(bonusRole.id)).map((m) => m.id);
+    changes.push(`bonus role: ${bonusRole}`);
+  }
+  const minAge = opt.getInteger("min_account_age");
+  if (minAge !== null) { gw.minAccountAgeDays = minAge; changes.push(minAge ? `min account age: ${minAge} days` : "min account age removed"); }
+  if (opt.getBoolean("clear_requirements")) {
+    gw.requiredRoleId = null;
+    gw.bonusRoleId = null;
+    gw.bonusEntries = [];
+    gw.minAccountAgeDays = 0;
+    changes.push("all requirements removed");
+  }
+
+  if (!changes.length) return modReply(interaction, "Nothing changed", "Pick at least one option to edit.", false);
+  saveData();
+  if (gw.status === "open") scheduleGiveaway(interaction.guild, gw);
+  await refreshGiveawayMessage(interaction.guild, gw);
+  await log(interaction.guild, "Giveaway edited", `${interaction.user.tag} edited giveaway ${gw.id}: ${changes.join(", ")}.`);
+  await modReply(interaction, "Giveaway updated", `**${gw.prize}** was updated:\n• ${changes.join("\n• ")}`);
+}
+
+async function handleGiveawayJoin(interaction, data) {
+  const gw = data.giveaways[interaction.customId.split(":")[1]];
+  if (gw?.status === "paused") return modReply(interaction, "Giveaway paused", "This giveaway is paused right now. Try again later.", false);
+  if (!gw || gw.status !== "open") return modReply(interaction, "Giveaway closed", "This giveaway is no longer running.", false);
+  const userId = interaction.user.id;
+
+  if (gw.entries.includes(userId)) {
+    gw.entries = gw.entries.filter((id) => id !== userId);
+    gw.bonusEntries = gw.bonusEntries.filter((id) => id !== userId);
+    saveData();
+    queueGiveawayRefresh(interaction.guild, gw);
+    return modReply(interaction, "You left the giveaway", `You are no longer entered for **${gw.prize}**.`);
+  }
+
+  const member = interaction.member;
+  if (gw.requiredRoleId && !member.roles.cache.has(gw.requiredRoleId)) {
+    return modReply(interaction, "Requirement not met", `You need the <@&${gw.requiredRoleId}> role to join.`, false);
+  }
+  const ageDays = (Date.now() - interaction.user.createdTimestamp) / 86_400_000;
+  if (gw.minAccountAgeDays && ageDays < gw.minAccountAgeDays) {
+    return modReply(interaction, "Requirement not met", `Your Discord account must be older than **${gw.minAccountAgeDays} days**.`, false);
+  }
+
+  gw.entries.push(userId);
+  const bonus = Boolean(gw.bonusRoleId && member.roles.cache.has(gw.bonusRoleId));
+  if (bonus) gw.bonusEntries.push(userId);
+  saveData();
+  queueGiveawayRefresh(interaction.guild, gw);
+  await modReply(interaction, "You joined the giveaway! 🎉", `You are entered for **${gw.prize}**${bonus ? " with **2x** entries" : ""}.\nGood luck! Click the button again to leave.`);
+}
+
+// ---------- Scheduled tasks (tempbans, reminders) ----------
+
+const scheduledTasks = new Map();
+
+// setTimeout overflows past ~24.8 days, so long waits re-arm in chunks.
+function scheduleTask(key, atMs, run) {
+  clearTimeout(scheduledTasks.get(key));
+  const delay = atMs - Date.now();
+  const timer = setTimeout(() => {
+    scheduledTasks.delete(key);
+    if (atMs > Date.now() + 1000) return scheduleTask(key, atMs, run);
+    Promise.resolve().then(run).catch((err) => console.error(`[tasks] ${key} failed: ${err.message}`));
+  }, Math.max(0, Math.min(delay, MAX_TIMER_MS)));
+  timer.unref?.();
+  scheduledTasks.set(key, timer);
+}
+
+function cancelTask(key) {
+  clearTimeout(scheduledTasks.get(key));
+  scheduledTasks.delete(key);
+}
+
+function scheduleTempban(guild, userId) {
+  const entry = guildData(guild.id).tempbans[userId];
+  if (!entry) return;
+  scheduleTask(`tempban:${guild.id}:${userId}`, entry.until, async () => {
+    const data = guildData(guild.id);
+    if (!data.tempbans[userId]) return;
+    delete data.tempbans[userId];
+    saveData();
+    await guild.members.unban(userId, "Tempban expired").catch(() => null);
+    await log(guild, "Tempban expired", `Beacon unbanned ${userId} because their tempban ended.`);
+  });
+}
+
+function scheduleReminder(guild, reminder) {
+  scheduleTask(`reminder:${reminder.id}`, reminder.at, async () => {
+    const data = guildData(guild.id);
+    if (!data.reminders[reminder.id]) return;
+    delete data.reminders[reminder.id];
+    saveData();
+    const body = `${reminder.text}\n\n-# Set <t:${Math.floor(reminder.createdAt / 1000)}:R> in **${guild.name}**`;
+    const user = await client.users.fetch(reminder.userId).catch(() => null);
+    const dmSent = !reminder.inChannel && user && await user.send({ components: [v2Notice("⏰ Reminder", body)], flags: MessageFlags.IsComponentsV2 }).then(() => true).catch(() => false);
+    if (dmSent) return;
+    const channel = guild.channels.cache.get(reminder.channelId);
+    await channel?.send({ content: `<@${reminder.userId}>`, components: [v2Notice("⏰ Reminder", body)], flags: MessageFlags.IsComponentsV2, allowedMentions: { users: [reminder.userId] } }).catch(() => null);
+  });
+}
+
+function scheduleExistingTasks() {
+  for (const guild of client.guilds.cache.values()) {
+    const data = guildData(guild.id);
+    for (const userId of Object.keys(data.tempbans)) scheduleTempban(guild, userId);
+    for (const reminder of Object.values(data.reminders)) scheduleReminder(guild, reminder);
+  }
+}
+
+// ---------- More moderation ----------
+
+async function tempbanCommand(interaction) {
+  const user = interaction.options.getUser("user", true);
+  const seconds = parseDuration(interaction.options.getString("duration", true));
+  if (!seconds || seconds < 60 || seconds > 365 * 86400) {
+    return modReply(interaction, "Invalid duration", "Use a duration like `1h`, `3d` or `2w`. Minimum 1 minute, maximum 365 days.", false);
+  }
+  const reason = interaction.options.getString("reason") || `Tempbanned by ${interaction.user.tag}`;
+  await prepareModerationAction(interaction, "tempban", user.id, reason, interaction.options.getInteger("delete_days") || 0, seconds, interaction.options.getBoolean("dm"));
+}
+
+async function softbanCommand(interaction) {
+  const user = interaction.options.getUser("user", true);
+  const reason = interaction.options.getString("reason") || `Softbanned by ${interaction.user.tag}`;
+  const days = interaction.options.getInteger("delete_days") ?? 7;
+  await prepareModerationAction(interaction, "softban", user.id, reason, days, 0, interaction.options.getBoolean("dm"));
+}
+
+function warnPunishmentFor(settings, count) {
+  const p = settings.warnPunish || {};
+  if (p.banAt && count >= p.banAt) return { type: "ban" };
+  if (p.kickAt && count >= p.kickAt) return { type: "kick" };
+  if (p.timeoutAt && count >= p.timeoutAt) return { type: "timeout", seconds: (p.timeoutMinutes || 60) * 60 };
+  return null;
+}
+
+async function applyWarnPunishment(guild, userId, count, data) {
+  const punishment = warnPunishmentFor(data.settings, count);
+  if (!punishment) return null;
+  const reason = `Automatic punishment: reached ${count} warnings`;
+  const member = await guild.members.fetch(userId).catch(() => null);
+  try {
+    if (punishment.type === "ban") {
+      await sendModerationDm(userId, guild, "ban", reason);
+      await guild.members.ban(userId, { reason });
+    } else if (!member) {
+      return "Member is not in the server anymore, no automatic punishment applied.";
+    } else if (punishment.type === "kick") {
+      await sendModerationDm(userId, guild, "kick", reason);
+      await member.kick(reason);
+    } else {
+      await member.timeout(punishment.seconds * 1000, reason);
+      await sendModerationDm(userId, guild, "timeout", reason, punishment.seconds);
+    }
+  } catch (err) {
+    return `Automatic ${punishment.type} failed: ${err?.message || "missing permissions"}.`;
+  }
+  const label = punishment.type === "timeout" ? `timed out for ${formatDuration(punishment.seconds)}` : `${punishment.type === "ban" ? "banned" : "kicked"}`;
+  await log(guild, "Automatic warn punishment", `${userId} was ${label} after reaching ${count} warnings.`);
+  return `Automatically **${label}** (reached ${count} warnings).`;
+}
+
+async function warnConfigCommand(interaction, data) {
+  const opt = interaction.options;
+  const p = data.settings.warnPunish = data.settings.warnPunish || {};
+  for (const [option, key] of [["timeout_at", "timeoutAt"], ["timeout_minutes", "timeoutMinutes"], ["kick_at", "kickAt"], ["ban_at", "banAt"]]) {
+    const value = opt.getInteger(option);
+    if (value !== null) p[key] = value;
+  }
+  saveData();
+  const line = (value, text) => (value ? text : "off");
+  await modReply(interaction, "Warn punishments", [
+    `**Timeout:** ${line(p.timeoutAt, `at ${p.timeoutAt} warnings for ${p.timeoutMinutes || 60} min`)}`,
+    `**Kick:** ${line(p.kickAt, `at ${p.kickAt} warnings`)}`,
+    `**Ban:** ${line(p.banAt, `at ${p.banAt} warnings`)}`,
+    "",
+    "-# The strongest matching punishment is applied every time someone gets warned. Set a value to 0 to turn it off.",
+  ].join("\n"));
+}
+
+// ---------- Info commands ----------
+
+function unix(ms) {
+  return Math.floor(ms / 1000);
+}
+
+async function userInfoCommand(interaction) {
+  const user = await (interaction.options.getUser("user") || interaction.user).fetch(true).catch(() => interaction.options.getUser("user") || interaction.user);
+  const member = await interaction.guild.members.fetch(user.id).catch(() => null);
+  const data = guildData(interaction.guild.id);
+  const warnings = (data.warnings[user.id] || []).length;
+  const roles = member ? member.roles.cache.filter((r) => r.id !== interaction.guild.id).sort((a, b) => b.position - a.position).map((r) => `${r}`) : [];
+  const lines = [
+    `## ${user.globalName || user.username}`,
+    `**Username:** ${user.tag}${user.bot ? " · 🤖 Bot" : ""}`,
+    `**ID:** \`${user.id}\``,
+    `**Account created:** <t:${unix(user.createdTimestamp)}:D> (<t:${unix(user.createdTimestamp)}:R>)`,
+    member ? `**Joined server:** <t:${unix(member.joinedTimestamp)}:D> (<t:${unix(member.joinedTimestamp)}:R>)` : "**Joined server:** not a member",
+    member?.premiumSince ? `**Boosting since:** <t:${unix(member.premiumSinceTimestamp)}:R>` : null,
+    member?.isCommunicationDisabled() ? `**Timed out until:** <t:${unix(member.communicationDisabledUntilTimestamp)}:R>` : null,
+    `**Warnings:** ${warnings}`,
+    member ? `**Roles (${roles.length}):** ${roles.slice(0, 20).join(" ") || "none"}${roles.length > 20 ? " …" : ""}` : null,
+  ].filter(Boolean);
+  const section = new SectionBuilder()
+    .addTextDisplayComponents(new TextDisplayBuilder().setContent(lines.join("\n")))
+    .setThumbnailAccessory(new ThumbnailBuilder().setURL(user.displayAvatarURL({ size: 256 })));
+  const container = new ContainerBuilder().setAccentColor(member?.displayColor || BRAND_COLOR).addSectionComponents(section);
+  await interaction.reply({ components: [container], flags: MessageFlags.IsComponentsV2, allowedMentions: { parse: [] } });
+}
+
+async function avatarCommand(interaction) {
+  const user = interaction.options.getUser("user") || interaction.user;
+  const member = await interaction.guild.members.fetch(user.id).catch(() => null);
+  const globalUrl = user.displayAvatarURL({ size: 1024 });
+  const serverUrl = member?.avatar ? member.displayAvatarURL({ size: 1024 }) : null;
+  const container = new ContainerBuilder().setAccentColor(BRAND_COLOR)
+    .addTextDisplayComponents(new TextDisplayBuilder().setContent(`## Avatar of ${user.username}\n[Open full size](${serverUrl || globalUrl})${serverUrl ? ` · [Global avatar](${globalUrl})` : ""}`))
+    .addMediaGalleryComponents(new MediaGalleryBuilder().addItems(new MediaGalleryItemBuilder().setURL(serverUrl || globalUrl)));
+  await interaction.reply({ components: [container], flags: MessageFlags.IsComponentsV2 });
+}
+
+async function roleInfoCommand(interaction) {
+  const role = interaction.options.getRole("role", true);
+  await interaction.deferReply();
+  await interaction.guild.members.fetch().catch(() => null);
+  const keyPerms = ["Administrator", "ManageGuild", "ManageRoles", "ManageChannels", "BanMembers", "KickMembers", "ModerateMembers", "ManageMessages", "MentionEveryone"]
+    .filter((perm) => role.permissions.has(PermissionFlagsBits[perm]));
+  const lines = [
+    `## ${role.name}`,
+    `**ID:** \`${role.id}\``,
+    `**Color:** ${role.hexColor}`,
+    `**Members:** ${role.members.size}`,
+    `**Position:** ${role.position}`,
+    `**Created:** <t:${unix(role.createdTimestamp)}:D>`,
+    `**Mentionable:** ${role.mentionable ? "yes" : "no"} · **Shown separately:** ${role.hoist ? "yes" : "no"} · **Managed:** ${role.managed ? "yes (bot/integration)" : "no"}`,
+    `**Key permissions:** ${keyPerms.length ? keyPerms.join(", ") : "none"}`,
+  ];
+  await interaction.editReply({ components: [new ContainerBuilder().setAccentColor(role.color || BRAND_COLOR).addTextDisplayComponents(new TextDisplayBuilder().setContent(lines.join("\n")))], flags: MessageFlags.IsComponentsV2 });
+}
+
+// ---------- Reminders ----------
+
+async function remindCommand(interaction, data) {
+  const sub = interaction.options.getSubcommand();
+  const mine = Object.values(data.reminders).filter((r) => r.userId === interaction.user.id).sort((a, b) => a.at - b.at);
+
+  if (sub === "list") {
+    if (!mine.length) return modReply(interaction, "Your reminders", "You have no open reminders.");
+    return modReply(interaction, `Your reminders (${mine.length})`, mine.map((r) => `\`${r.id}\` · <t:${unix(r.at)}:R> · ${r.text.slice(0, 80)}`).join("\n"));
+  }
+
+  if (sub === "delete") {
+    const id = interaction.options.getString("reminder_id", true).trim();
+    const reminder = data.reminders[id];
+    if (!reminder || reminder.userId !== interaction.user.id) return modReply(interaction, "Not found", "You have no reminder with that ID. Use `/remind list`.", false);
+    delete data.reminders[id];
+    cancelTask(`reminder:${id}`);
+    saveData();
+    return modReply(interaction, "Reminder deleted", `Reminder \`${id}\` was removed.`);
+  }
+
+  const seconds = parseDuration(interaction.options.getString("time", true));
+  if (!seconds || seconds < 30 || seconds > 365 * 86400) return modReply(interaction, "Invalid time", "Use a time like `10m`, `2h`, `1d` or `1w`. Minimum 30s, maximum 365 days.", false);
+  if (mine.length >= 25) return modReply(interaction, "Too many reminders", "You can have up to 25 open reminders. Delete some with `/remind delete`.", false);
+  const reminder = {
+    id: `r${Date.now().toString(36)}`,
+    userId: interaction.user.id,
+    channelId: interaction.channelId,
+    text: interaction.options.getString("message", true).slice(0, 1000),
+    inChannel: interaction.options.getBoolean("in_channel") === true,
+    createdAt: Date.now(),
+    at: Date.now() + seconds * 1000,
+  };
+  data.reminders[reminder.id] = reminder;
+  saveData();
+  scheduleReminder(interaction.guild, reminder);
+  await modReply(interaction, "Reminder set ⏰", `I will remind you <t:${unix(reminder.at)}:R> ${reminder.inChannel ? "in this channel" : "via DM"}.\nID: \`${reminder.id}\``);
+}
+
+// ---------- AFK ----------
+
+async function afkCommand(interaction, data) {
+  const reason = (interaction.options.getString("reason") || "AFK").slice(0, 200);
+  data.afk[interaction.user.id] = { reason, since: Date.now() };
+  saveData();
+  await interaction.reply({ components: [v2Notice("AFK set", `${interaction.user} is now AFK: ${reason}`)], flags: MessageFlags.IsComponentsV2, allowedMentions: { parse: [] } });
+}
+
+async function handleAfkMessage(message, data) {
+  if (data.afk[message.author.id]) {
+    const { since } = data.afk[message.author.id];
+    delete data.afk[message.author.id];
+    saveData();
+    const note = await message.reply({ content: `Welcome back ${message.author}! I removed your AFK (you were away for ${formatDuration((Date.now() - since) / 1000)}).`, allowedMentions: { parse: [] } }).catch(() => null);
+    if (note) setTimeout(() => note.delete().catch(() => null), 10_000).unref?.();
+  }
+  const afkMentions = message.mentions.users.filter((user) => data.afk[user.id] && user.id !== message.author.id).first(3);
+  if (!afkMentions.length) return;
+  const lines = afkMentions.map((user) => `**${user.username}** is AFK: ${data.afk[user.id].reason} (<t:${unix(data.afk[user.id].since)}:R>)`);
+  await message.reply({ content: lines.join("\n"), allowedMentions: { parse: [] } }).catch(() => null);
+}
+
+// ---------- Suggestions ----------
+
+function suggestionContainer(s) {
+  const statusText = { open: "🗳️ Open for votes", approved: "✅ Approved", denied: "❌ Denied", considered: "🤔 Under consideration" }[s.status];
+  const accent = { open: BRAND_COLOR, approved: 0x3ba55c, denied: 0xed4245, considered: 0xffb800 }[s.status];
+  const score = s.up.length - s.down.length;
+  const review = s.reviewerId ? `\n\n**Response from <@${s.reviewerId}>:** ${s.reviewReason || "No reason given."}` : "";
+  const closed = s.status === "approved" || s.status === "denied";
+  return new ContainerBuilder().setAccentColor(accent)
+    .addTextDisplayComponents(new TextDisplayBuilder().setContent(`## Suggestion #${s.number}\n${s.text}\n\n**From:** <@${s.authorId}>\n**Status:** ${statusText}\n**Votes:** 👍 ${s.up.length} · 👎 ${s.down.length} · Score ${score > 0 ? "+" : ""}${score}${review}`))
+    .addActionRowComponents(new ActionRowBuilder().addComponents(
+      new ButtonBuilder().setCustomId(`suggest_vote:${s.id}:up`).setLabel(`👍 ${s.up.length}`).setStyle(ButtonStyle.Success).setDisabled(closed),
+      new ButtonBuilder().setCustomId(`suggest_vote:${s.id}:down`).setLabel(`👎 ${s.down.length}`).setStyle(ButtonStyle.Danger).setDisabled(closed)
+    ))
+    .addTextDisplayComponents(new TextDisplayBuilder().setContent(`-# Suggestion ID: ${s.id} · Click again to remove your vote.`));
+}
+
+async function suggestCommand(interaction, data) {
+  const channel = interaction.guild.channels.cache.get(data.settings.suggestionChannelId);
+  if (!channel) return modReply(interaction, "Suggestions are not set up", "An admin needs to run `/suggestion setup` first.", false);
+  data.settings.suggestionCounter = (data.settings.suggestionCounter || 0) + 1;
+  const s = {
+    id: `s${Date.now().toString(36)}`,
+    number: data.settings.suggestionCounter,
+    authorId: interaction.user.id,
+    text: interaction.options.getString("idea", true).slice(0, 1500),
+    up: [],
+    down: [],
+    status: "open",
+    channelId: channel.id,
+    messageId: null,
+    createdAt: new Date().toISOString(),
+  };
+  const message = await channel.send({ components: [suggestionContainer(s)], flags: MessageFlags.IsComponentsV2, allowedMentions: { parse: [] } }).catch(() => null);
+  if (!message) return modReply(interaction, "Could not post", `Beacon cannot send messages in ${channel}.`, false);
+  s.messageId = message.id;
+  data.suggestions[s.id] = s;
+  saveData();
+  if (data.settings.suggestionThreads) await message.startThread({ name: `Suggestion #${s.number}`.slice(0, 100), autoArchiveDuration: 1440 }).catch(() => null);
+  await modReply(interaction, "Suggestion posted", `Your suggestion #${s.number} is now in ${channel}. [Jump to it](${message.url})`);
+}
+
+async function handleSuggestionVote(interaction, data) {
+  const [, id, direction] = interaction.customId.split(":");
+  const s = data.suggestions[id];
+  if (!s || s.status === "approved" || s.status === "denied") return modReply(interaction, "Voting closed", "This suggestion is no longer open for votes.", false);
+  const userId = interaction.user.id;
+  const had = s[direction].includes(userId);
+  s.up = s.up.filter((u) => u !== userId);
+  s.down = s.down.filter((u) => u !== userId);
+  if (!had) s[direction].push(userId);
+  saveData();
+  await interaction.update({ components: [suggestionContainer(s)], flags: MessageFlags.IsComponentsV2, allowedMentions: { parse: [] } });
+}
+
+async function suggestionCommand(interaction, data) {
+  const sub = interaction.options.getSubcommand();
+  if (sub === "setup") {
+    const channel = interaction.options.getChannel("channel", true);
+    data.settings.suggestionChannelId = channel.id;
+    data.settings.suggestionThreads = interaction.options.getBoolean("threads") === true;
+    saveData();
+    return modReply(interaction, "Suggestions ready", `New suggestions from \`/suggest\` will be posted in ${channel}.${data.settings.suggestionThreads ? "\nEach suggestion gets its own discussion thread." : ""}`);
+  }
+
+  const id = interaction.options.getString("suggestion_id", true).trim().replace(/^#/, "");
+  const s = data.suggestions[id] || Object.values(data.suggestions).find((x) => String(x.number) === id || x.messageId === id);
+  if (!s) return modReply(interaction, "Not found", "Use the suggestion ID from the footer, the number (e.g. `12`) or the message ID.", false);
+  s.status = { approve: "approved", deny: "denied", consider: "considered" }[sub];
+  s.reviewerId = interaction.user.id;
+  s.reviewReason = (interaction.options.getString("reason") || "").slice(0, 500);
+  saveData();
+  const channel = interaction.guild.channels.cache.get(s.channelId);
+  const message = await channel?.messages.fetch(s.messageId).catch(() => null);
+  await message?.edit({ components: [suggestionContainer(s)], flags: MessageFlags.IsComponentsV2, allowedMentions: { parse: [] } }).catch(() => null);
+  const author = await client.users.fetch(s.authorId).catch(() => null);
+  await author?.send({ components: [v2Notice(`Your suggestion was ${s.status}`, `Your suggestion #${s.number} in **${interaction.guild.name}** is now **${s.status}**.\n${s.reviewReason ? `Reason: ${s.reviewReason}` : ""}`)], flags: MessageFlags.IsComponentsV2 }).catch(() => null);
+  await log(interaction.guild, "Suggestion reviewed", `${interaction.user.tag} marked suggestion #${s.number} as ${s.status}.`);
+  await modReply(interaction, "Suggestion updated", `Suggestion #${s.number} is now **${s.status}**.`);
+}
+
+// ---------- Starboard ----------
+
+async function starboardCommand(interaction, data) {
+  const sub = interaction.options.getSubcommand();
+  if (sub === "disable") {
+    data.settings.starboard = null;
+    saveData();
+    return modReply(interaction, "Starboard disabled", "Messages will no longer be posted to the starboard.");
+  }
+  const channel = interaction.options.getChannel("channel", true);
+  const emoji = (interaction.options.getString("emoji") || "⭐").trim();
+  data.settings.starboard = { channelId: channel.id, threshold: interaction.options.getInteger("threshold") || 3, emoji, allowSelf: interaction.options.getBoolean("self_star") === true };
+  saveData();
+  await modReply(interaction, "Starboard ready", `Messages with **${data.settings.starboard.threshold}x** ${emoji} will be posted in ${channel}.`);
+}
+
+function starboardEmojiMatches(reaction, wanted) {
+  const custom = String(wanted).match(/<a?:\w+:(\d+)>/);
+  return custom ? reaction.emoji.id === custom[1] : reaction.emoji.name === wanted;
+}
+
+async function handleStarboardReaction(reaction) {
+  if (reaction.partial) await reaction.fetch().catch(() => null);
+  const message = reaction.message.partial ? await reaction.message.fetch().catch(() => null) : reaction.message;
+  if (!message?.guild) return;
+  const data = guildData(message.guild.id);
+  const config = data.settings.starboard;
+  if (!config || message.channelId === config.channelId || !starboardEmojiMatches(reaction, config.emoji)) return;
+  const users = await reaction.users.fetch().catch(() => null);
+  if (!users) return;
+  const count = users.filter((u) => !u.bot && (config.allowSelf || u.id !== message.author.id)).size;
+  const existingId = data.starboardPosts[message.id];
+  if (count < config.threshold && !existingId) return;
+
+  const board = message.guild.channels.cache.get(config.channelId);
+  if (!board) return;
+  const header = `${config.emoji} **${count}** · ${message.channel}`;
+  const image = message.attachments.find((a) => a.contentType?.startsWith("image/"))?.url || message.embeds.find((e) => e.image)?.image?.url;
+  const embed = new EmbedBuilder()
+    .setColor(0xffb800)
+    .setAuthor({ name: message.author.tag, iconURL: message.author.displayAvatarURL() })
+    .setDescription(`${message.content?.slice(0, 3900) || "*No text*"}\n\n[Jump to message](${message.url})`)
+    .setTimestamp(message.createdAt);
+  if (image) embed.setImage(image);
+
+  if (existingId) {
+    const posted = await board.messages.fetch(existingId).catch(() => null);
+    if (posted) await posted.edit({ content: header, embeds: [embed] }).catch(() => null);
+    return;
+  }
+  const posted = await board.send({ content: header, embeds: [embed], allowedMentions: { parse: [] } }).catch(() => null);
+  if (posted) {
+    data.starboardPosts[message.id] = posted.id;
+    saveData();
+  }
+}
+
+// ---------- Verification ----------
+
+async function verifyCommand(interaction, data) {
+  const role = interaction.options.getRole("role", true);
+  const channel = interaction.options.getChannel("channel") || interaction.channel;
+  const me = interaction.guild.members.me;
+  if (role.managed || role.position >= me.roles.highest.position) {
+    return modReply(interaction, "Role too high", `Beacon's highest role must be above ${role} to give it out.`, false);
+  }
+  data.settings.verify = { roleId: role.id, minAccountAgeDays: interaction.options.getInteger("min_account_age") || 0 };
+  saveData();
+  const text = interaction.options.getString("message") || "Welcome! Click the button below to verify and unlock the server.";
+  const panel = new ContainerBuilder().setAccentColor(BRAND_COLOR)
+    .addTextDisplayComponents(new TextDisplayBuilder().setContent(`## ✅ Verification\n${text.replace(/\\n/g, "\n")}`))
+    .addActionRowComponents(new ActionRowBuilder().addComponents(
+      new ButtonBuilder().setCustomId("beacon_verify").setLabel("Verify").setEmoji("✅").setStyle(ButtonStyle.Success)
+    ));
+  const sent = await channel.send({ components: [panel], flags: MessageFlags.IsComponentsV2 }).catch(() => null);
+  if (!sent) return modReply(interaction, "Could not post", `Beacon cannot send messages in ${channel}.`, false);
+  await modReply(interaction, "Verification ready", `Panel posted in ${channel}. Members get ${role} after clicking **Verify**.${data.settings.verify.minAccountAgeDays ? `\nAccounts younger than ${data.settings.verify.minAccountAgeDays} days are rejected.` : ""}`);
+}
+
+async function handleVerifyButton(interaction, data) {
+  const config = data.settings.verify;
+  const role = config && interaction.guild.roles.cache.get(config.roleId);
+  if (!role) return modReply(interaction, "Verification offline", "Staff needs to run `/verify` again.", false);
+  if (interaction.member.roles.cache.has(role.id)) return modReply(interaction, "Already verified", "You are already verified. Have fun!");
+  const ageDays = (Date.now() - interaction.user.createdTimestamp) / 86_400_000;
+  if (config.minAccountAgeDays && ageDays < config.minAccountAgeDays) {
+    await log(interaction.guild, "Verification rejected", `${interaction.user.tag} tried to verify with an account that is ${Math.floor(ageDays)} days old.`);
+    return modReply(interaction, "Account too new", `Your Discord account must be at least **${config.minAccountAgeDays} days** old to verify here.`, false);
+  }
+  const added = await interaction.member.roles.add(role, "Beacon verification").then(() => true).catch(() => false);
+  if (!added) return modReply(interaction, "Could not verify", "Beacon could not give you the role. Please tell the staff.", false);
+  await log(interaction.guild, "Member verified", `${interaction.user.tag} verified and received @${role.name}.`);
+  await modReply(interaction, "Verified ✅", `Welcome! You now have ${role}.`);
+}
+
+// ---------- Anti-raid ----------
+
+const recentJoins = new Map();
+const raidModes = new Map();
+const RAID_MODE_MS = 10 * 60_000;
+const VERIFICATION_LEVEL_VERY_HIGH = 4; // GuildVerificationLevel.VeryHigh: verified phone required
+
+async function antiraidCommand(interaction, data) {
+  const sub = interaction.options.getSubcommand();
+  if (sub === "disable") {
+    data.settings.antiraid = null;
+    saveData();
+    await endRaidMode(interaction.guild, "Anti-raid disabled by staff");
+    return modReply(interaction, "Anti-raid disabled", "Beacon no longer watches join waves.");
+  }
+  if (sub === "status") {
+    const c = data.settings.antiraid;
+    const active = raidModes.has(interaction.guild.id);
+    return modReply(interaction, "Anti-raid status", c ? `**Enabled:** ${c.joins} joins in ${c.seconds}s\n**Action during raid:** ${c.action}\n**Raid mode right now:** ${active ? "🚨 ACTIVE" : "no"}` : "Anti-raid is disabled. Use `/antiraid enable`.");
+  }
+  if (sub === "end") {
+    if (!raidModes.has(interaction.guild.id)) return modReply(interaction, "No raid mode", "Raid mode is not active.", false);
+    await endRaidMode(interaction.guild, `Ended by ${interaction.user.tag}`);
+    return modReply(interaction, "Raid mode ended", "The verification level was restored.");
+  }
+  data.settings.antiraid = {
+    joins: interaction.options.getInteger("joins") || 8,
+    seconds: interaction.options.getInteger("seconds") || 15,
+    action: interaction.options.getString("action") || "alert",
+  };
+  saveData();
+  const c = data.settings.antiraid;
+  await modReply(interaction, "Anti-raid enabled", `If **${c.joins}** people join within **${c.seconds}s**, Beacon starts raid mode for 10 minutes:\n• Server verification level goes to the highest setting\n• An alert is sent to the log channel\n${c.action === "kick" ? "• New joiners during raid mode are kicked" : c.action === "timeout" ? "• New joiners during raid mode are timed out for 1 hour" : "• New joiners are only logged"}`);
+}
+
+async function endRaidMode(guild, reason) {
+  const state = raidModes.get(guild.id);
+  if (!state) return;
+  raidModes.delete(guild.id);
+  clearTimeout(state.timer);
+  await guild.setVerificationLevel(state.previousLevel, reason).catch(() => null);
+  await log(guild, "Raid mode ended", `${reason}. Verification level restored.`);
+}
+
+// Returns true when the member was handled by raid mode.
+async function handleAntiraidJoin(member, data) {
+  const config = data.settings.antiraid;
+  if (!config) return false;
+  const guild = member.guild;
+  const now = Date.now();
+  const joins = (recentJoins.get(guild.id) || []).filter((t) => now - t < config.seconds * 1000);
+  joins.push(now);
+  recentJoins.set(guild.id, joins);
+
+  if (!raidModes.has(guild.id) && joins.length >= config.joins) {
+    const previousLevel = guild.verificationLevel;
+    const timer = setTimeout(() => endRaidMode(guild, "Raid mode expired after 10 minutes"), RAID_MODE_MS);
+    timer.unref?.();
+    raidModes.set(guild.id, { previousLevel, timer });
+    await guild.setVerificationLevel(VERIFICATION_LEVEL_VERY_HIGH, "Beacon anti-raid: join wave detected").catch(() => null);
+    await log(guild, "🚨 Raid detected", `${joins.length} members joined within ${config.seconds}s. Raid mode is active for 10 minutes. Use /antiraid end to stop it early.`);
+  }
+
+  if (!raidModes.has(guild.id) || config.action === "alert") return false;
+  if (config.action === "kick") await member.kick("Beacon anti-raid: joined during raid mode").catch(() => null);
+  if (config.action === "timeout") await member.timeout(60 * 60_000, "Beacon anti-raid: joined during raid mode").catch(() => null);
+  await log(guild, "Raid join handled", `${member.user.tag} (${member.id}) joined during raid mode and was ${config.action === "kick" ? "kicked" : "timed out"}.`);
+  return config.action === "kick";
 }
 
 const pendingEmojiSteals = new Map();
@@ -3233,6 +4270,230 @@ const commands = [
     ),
 
   new SlashCommandBuilder()
+    .setName("kick")
+    .setDescription("Kick a member with a Components V2 confirmation and optional DM.")
+    .setDefaultMemberPermissions(PermissionFlagsBits.KickMembers)
+    .addUserOption((opt) => opt.setName("user").setDescription("Member to kick").setRequired(true))
+    .addStringOption((opt) => opt.setName("reason").setDescription("Reason for the kick").setMaxLength(500))
+    .addBooleanOption((opt) => opt.setName("dm").setDescription("Send the member a branded moderation DM")),
+
+  new SlashCommandBuilder()
+    .setName("untimeout")
+    .setDescription("Remove a member's timeout early.")
+    .setDefaultMemberPermissions(PermissionFlagsBits.ModerateMembers)
+    .addUserOption((opt) => opt.setName("user").setDescription("Member to untimeout").setRequired(true))
+    .addStringOption((opt) => opt.setName("reason").setDescription("Reason").setMaxLength(500)),
+
+  new SlashCommandBuilder()
+    .setName("warn")
+    .setDescription("Warn a member. Warnings are saved and can be listed with /warnings.")
+    .setDefaultMemberPermissions(PermissionFlagsBits.ModerateMembers)
+    .addUserOption((opt) => opt.setName("user").setDescription("Member to warn").setRequired(true))
+    .addStringOption((opt) => opt.setName("reason").setDescription("Reason for the warning").setMaxLength(500).setRequired(true))
+    .addBooleanOption((opt) => opt.setName("dm").setDescription("DM the member about the warning (default: on)")),
+
+  new SlashCommandBuilder()
+    .setName("warnings")
+    .setDescription("Show all warnings of a member.")
+    .setDefaultMemberPermissions(PermissionFlagsBits.ModerateMembers)
+    .addUserOption((opt) => opt.setName("user").setDescription("Member to check").setRequired(true)),
+
+  new SlashCommandBuilder()
+    .setName("warn-clear")
+    .setDescription("Remove one warning or all warnings of a member.")
+    .setDefaultMemberPermissions(PermissionFlagsBits.ModerateMembers)
+    .addUserOption((opt) => opt.setName("user").setDescription("Member").setRequired(true))
+    .addStringOption((opt) => opt.setName("warn_id").setDescription("Only remove this warning ID (leave empty to clear all)").setMaxLength(20)),
+
+  new SlashCommandBuilder()
+    .setName("lock")
+    .setDescription("Lock a channel so only staff can write.")
+    .setDefaultMemberPermissions(PermissionFlagsBits.ManageChannels)
+    .addChannelOption((opt) => opt.setName("channel").setDescription("Channel to lock (default: this one)").addChannelTypes(ChannelType.GuildText, ChannelType.GuildAnnouncement))
+    .addStringOption((opt) => opt.setName("reason").setDescription("Reason").setMaxLength(300)),
+
+  new SlashCommandBuilder()
+    .setName("unlock")
+    .setDescription("Unlock a channel that was locked with /lock.")
+    .setDefaultMemberPermissions(PermissionFlagsBits.ManageChannels)
+    .addChannelOption((opt) => opt.setName("channel").setDescription("Channel to unlock (default: this one)").addChannelTypes(ChannelType.GuildText, ChannelType.GuildAnnouncement))
+    .addStringOption((opt) => opt.setName("reason").setDescription("Reason").setMaxLength(300)),
+
+  new SlashCommandBuilder()
+    .setName("slowmode")
+    .setDescription("Set the slowmode of a channel (0 = off).")
+    .setDefaultMemberPermissions(PermissionFlagsBits.ManageChannels)
+    .addIntegerOption((opt) => opt.setName("seconds").setDescription("Seconds between messages, 0-21600").setMinValue(0).setMaxValue(21600).setRequired(true))
+    .addChannelOption((opt) => opt.setName("channel").setDescription("Channel (default: this one)").addChannelTypes(ChannelType.GuildText, ChannelType.GuildAnnouncement)),
+
+  new SlashCommandBuilder()
+    .setName("tempban")
+    .setDescription("Ban a user for a limited time. Beacon unbans them automatically.")
+    .setDefaultMemberPermissions(PermissionFlagsBits.BanMembers)
+    .addUserOption((opt) => opt.setName("user").setDescription("User to tempban").setRequired(true))
+    .addStringOption((opt) => opt.setName("duration").setDescription("e.g. 1h, 3d, 2w (max 365d)").setMaxLength(20).setRequired(true))
+    .addStringOption((opt) => opt.setName("reason").setDescription("Reason").setMaxLength(500))
+    .addIntegerOption((opt) => opt.setName("delete_days").setDescription("Delete messages from the last 0-7 days").setMinValue(0).setMaxValue(7))
+    .addBooleanOption((opt) => opt.setName("dm").setDescription("Send the user a branded moderation DM")),
+
+  new SlashCommandBuilder()
+    .setName("softban")
+    .setDescription("Ban and instantly unban: removes the member and deletes their recent messages.")
+    .setDefaultMemberPermissions(PermissionFlagsBits.BanMembers)
+    .addUserOption((opt) => opt.setName("user").setDescription("Member to softban").setRequired(true))
+    .addStringOption((opt) => opt.setName("reason").setDescription("Reason").setMaxLength(500))
+    .addIntegerOption((opt) => opt.setName("delete_days").setDescription("Delete messages from the last 1-7 days (default 7)").setMinValue(1).setMaxValue(7))
+    .addBooleanOption((opt) => opt.setName("dm").setDescription("Send the member a branded moderation DM")),
+
+  new SlashCommandBuilder()
+    .setName("warn-config")
+    .setDescription("Automatic punishments when members reach a number of warnings.")
+    .setDefaultMemberPermissions(PermissionFlagsBits.ManageGuild)
+    .addIntegerOption((opt) => opt.setName("timeout_at").setDescription("Timeout at this many warnings (0 = off)").setMinValue(0).setMaxValue(50))
+    .addIntegerOption((opt) => opt.setName("timeout_minutes").setDescription("Timeout length in minutes (default 60)").setMinValue(1).setMaxValue(40320))
+    .addIntegerOption((opt) => opt.setName("kick_at").setDescription("Kick at this many warnings (0 = off)").setMinValue(0).setMaxValue(50))
+    .addIntegerOption((opt) => opt.setName("ban_at").setDescription("Ban at this many warnings (0 = off)").setMinValue(0).setMaxValue(50)),
+
+  new SlashCommandBuilder()
+    .setName("userinfo")
+    .setDescription("Show account age, join date, roles and warnings of a user.")
+    .addUserOption((opt) => opt.setName("user").setDescription("User (default: you)")),
+
+  new SlashCommandBuilder()
+    .setName("avatar")
+    .setDescription("Show a user's avatar in full size.")
+    .addUserOption((opt) => opt.setName("user").setDescription("User (default: you)")),
+
+  new SlashCommandBuilder()
+    .setName("roleinfo")
+    .setDescription("Show details about a role.")
+    .addRoleOption((opt) => opt.setName("role").setDescription("Role").setRequired(true)),
+
+  new SlashCommandBuilder()
+    .setName("remind")
+    .setDescription("Set reminders for yourself.")
+    .addSubcommand((sub) => sub.setName("set").setDescription("Create a reminder.")
+      .addStringOption((opt) => opt.setName("time").setDescription("In how long? e.g. 10m, 2h, 1d").setMaxLength(20).setRequired(true))
+      .addStringOption((opt) => opt.setName("message").setDescription("What should I remind you about?").setMaxLength(1000).setRequired(true))
+      .addBooleanOption((opt) => opt.setName("in_channel").setDescription("Remind you in this channel instead of DM")))
+    .addSubcommand((sub) => sub.setName("list").setDescription("Show your open reminders."))
+    .addSubcommand((sub) => sub.setName("delete").setDescription("Delete a reminder.")
+      .addStringOption((opt) => opt.setName("reminder_id").setDescription("ID from /remind list").setRequired(true))),
+
+  new SlashCommandBuilder()
+    .setName("afk")
+    .setDescription("Set yourself AFK. Beacon tells people who ping you.")
+    .addStringOption((opt) => opt.setName("reason").setDescription("Why are you away?").setMaxLength(200)),
+
+  new SlashCommandBuilder()
+    .setName("suggest")
+    .setDescription("Post a suggestion for the server.")
+    .addStringOption((opt) => opt.setName("idea").setDescription("Your suggestion").setMaxLength(1500).setRequired(true)),
+
+  new SlashCommandBuilder()
+    .setName("suggestion")
+    .setDescription("Manage server suggestions.")
+    .setDefaultMemberPermissions(PermissionFlagsBits.ManageGuild)
+    .addSubcommand((sub) => sub.setName("setup").setDescription("Choose the suggestion channel.")
+      .addChannelOption((opt) => opt.setName("channel").setDescription("Where suggestions are posted").addChannelTypes(ChannelType.GuildText).setRequired(true))
+      .addBooleanOption((opt) => opt.setName("threads").setDescription("Create a discussion thread for each suggestion")))
+    .addSubcommand((sub) => sub.setName("approve").setDescription("Approve a suggestion.")
+      .addStringOption((opt) => opt.setName("suggestion_id").setDescription("ID, number or message ID").setRequired(true))
+      .addStringOption((opt) => opt.setName("reason").setDescription("Response to the author").setMaxLength(500)))
+    .addSubcommand((sub) => sub.setName("deny").setDescription("Deny a suggestion.")
+      .addStringOption((opt) => opt.setName("suggestion_id").setDescription("ID, number or message ID").setRequired(true))
+      .addStringOption((opt) => opt.setName("reason").setDescription("Response to the author").setMaxLength(500)))
+    .addSubcommand((sub) => sub.setName("consider").setDescription("Mark a suggestion as under consideration.")
+      .addStringOption((opt) => opt.setName("suggestion_id").setDescription("ID, number or message ID").setRequired(true))
+      .addStringOption((opt) => opt.setName("reason").setDescription("Response to the author").setMaxLength(500))),
+
+  new SlashCommandBuilder()
+    .setName("starboard")
+    .setDescription("Highlight popular messages in a starboard channel.")
+    .setDefaultMemberPermissions(PermissionFlagsBits.ManageGuild)
+    .addSubcommand((sub) => sub.setName("setup").setDescription("Set up the starboard.")
+      .addChannelOption((opt) => opt.setName("channel").setDescription("Starboard channel").addChannelTypes(ChannelType.GuildText).setRequired(true))
+      .addIntegerOption((opt) => opt.setName("threshold").setDescription("Reactions needed (default 3)").setMinValue(1).setMaxValue(100))
+      .addStringOption((opt) => opt.setName("emoji").setDescription("Emoji to count (default ⭐)").setMaxLength(60))
+      .addBooleanOption((opt) => opt.setName("self_star").setDescription("Count the author's own reaction (default: no)")))
+    .addSubcommand((sub) => sub.setName("disable").setDescription("Turn the starboard off.")),
+
+  new SlashCommandBuilder()
+    .setName("verify")
+    .setDescription("Post a verification panel: members click a button to get a role.")
+    .setDefaultMemberPermissions(PermissionFlagsBits.ManageGuild)
+    .addRoleOption((opt) => opt.setName("role").setDescription("Role given after verifying").setRequired(true))
+    .addChannelOption((opt) => opt.setName("channel").setDescription("Where to post the panel (default: here)").addChannelTypes(ChannelType.GuildText))
+    .addStringOption((opt) => opt.setName("message").setDescription("Panel text. Use \\n for new lines.").setMaxLength(1500))
+    .addIntegerOption((opt) => opt.setName("min_account_age").setDescription("Reject accounts younger than this many days").setMinValue(1).setMaxValue(3650)),
+
+  new SlashCommandBuilder()
+    .setName("antiraid")
+    .setDescription("Detect join waves and lock the server down automatically.")
+    .setDefaultMemberPermissions(PermissionFlagsBits.ManageGuild)
+    .addSubcommand((sub) => sub.setName("enable").setDescription("Turn anti-raid on.")
+      .addIntegerOption((opt) => opt.setName("joins").setDescription("Joins that trigger raid mode (default 8)").setMinValue(3).setMaxValue(100))
+      .addIntegerOption((opt) => opt.setName("seconds").setDescription("Within how many seconds (default 15)").setMinValue(5).setMaxValue(300))
+      .addStringOption((opt) => opt.setName("action").setDescription("What happens to people joining during raid mode").addChoices(
+        { name: "Only alert (default)", value: "alert" },
+        { name: "Timeout for 1 hour", value: "timeout" },
+        { name: "Kick", value: "kick" })))
+    .addSubcommand((sub) => sub.setName("disable").setDescription("Turn anti-raid off."))
+    .addSubcommand((sub) => sub.setName("status").setDescription("Show anti-raid settings and state."))
+    .addSubcommand((sub) => sub.setName("end").setDescription("End an active raid mode now.")),
+
+  new SlashCommandBuilder()
+    .setName("say")
+    .setDescription("Let Beacon send a message. Use \\n for a new line.")
+    .setDefaultMemberPermissions(PermissionFlagsBits.ManageMessages)
+    .addStringOption((opt) => opt.setName("message").setDescription("What Beacon should say").setMaxLength(2000).setRequired(true))
+    .addChannelOption((opt) => opt.setName("channel").setDescription("Where to send it (default: this channel)").addChannelTypes(ChannelType.GuildText, ChannelType.GuildAnnouncement))
+    .addBooleanOption((opt) => opt.setName("ping").setDescription("Let mentions in the message actually ping (default: off)")),
+
+  new SlashCommandBuilder()
+    .setName("giveaway")
+    .setDescription("Run giveaways with requirements, bonus entries and rerolls.")
+    .setDefaultMemberPermissions(PermissionFlagsBits.ManageGuild)
+    .addSubcommand((sub) => sub.setName("start").setDescription("Start a new giveaway.")
+      .addStringOption((opt) => opt.setName("prize").setDescription("What can people win?").setMaxLength(200).setRequired(true))
+      .addStringOption((opt) => opt.setName("duration").setDescription("e.g. 30m, 2h, 1d12h, 1w").setMaxLength(20).setRequired(true))
+      .addIntegerOption((opt) => opt.setName("winners").setDescription("Number of winners (default 1)").setMinValue(1).setMaxValue(20))
+      .addStringOption((opt) => opt.setName("description").setDescription("Extra text shown in the giveaway").setMaxLength(1000))
+      .addChannelOption((opt) => opt.setName("channel").setDescription("Where to post it (default: this channel)").addChannelTypes(ChannelType.GuildText, ChannelType.GuildAnnouncement))
+      .addRoleOption((opt) => opt.setName("required_role").setDescription("Only members with this role can join"))
+      .addRoleOption((opt) => opt.setName("bonus_role").setDescription("Members with this role get 2x entries"))
+      .addIntegerOption((opt) => opt.setName("min_account_age").setDescription("Minimum Discord account age in days (anti-alt)").setMinValue(1).setMaxValue(3650))
+      .addStringOption((opt) => opt.setName("thumbnail").setDescription("HTTPS image URL shown next to the prize")))
+    .addSubcommand((sub) => sub.setName("end").setDescription("End a giveaway now and draw the winners.")
+      .addStringOption((opt) => opt.setName("giveaway_id").setDescription("Giveaway ID or message ID").setRequired(true)))
+    .addSubcommand((sub) => sub.setName("reroll").setDescription("Draw new winners for an ended giveaway.")
+      .addStringOption((opt) => opt.setName("giveaway_id").setDescription("Giveaway ID or message ID").setRequired(true))
+      .addIntegerOption((opt) => opt.setName("winners").setDescription("How many new winners (default 1)").setMinValue(1).setMaxValue(20)))
+    .addSubcommand((sub) => sub.setName("cancel").setDescription("Cancel a running giveaway without winners.")
+      .addStringOption((opt) => opt.setName("giveaway_id").setDescription("Giveaway ID or message ID").setRequired(true)))
+    .addSubcommand((sub) => sub.setName("edit").setDescription("Edit a running or paused giveaway.")
+      .addStringOption((opt) => opt.setName("giveaway_id").setDescription("Giveaway ID or message ID").setRequired(true))
+      .addStringOption((opt) => opt.setName("prize").setDescription("New prize").setMaxLength(200))
+      .addStringOption((opt) => opt.setName("description").setDescription("New description (\"none\" removes it)").setMaxLength(1000))
+      .addIntegerOption((opt) => opt.setName("winners").setDescription("New number of winners").setMinValue(1).setMaxValue(20))
+      .addStringOption((opt) => opt.setName("duration").setDescription("New time left from now, e.g. 2h").setMaxLength(20))
+      .addStringOption((opt) => opt.setName("add_time").setDescription("Add time on top, e.g. 30m").setMaxLength(20))
+      .addRoleOption((opt) => opt.setName("required_role").setDescription("New required role"))
+      .addRoleOption((opt) => opt.setName("bonus_role").setDescription("New 2x entries role"))
+      .addIntegerOption((opt) => opt.setName("min_account_age").setDescription("Minimum account age in days (0 removes it)").setMinValue(0).setMaxValue(3650))
+      .addStringOption((opt) => opt.setName("thumbnail").setDescription("New HTTPS image URL (\"none\" removes it)"))
+      .addBooleanOption((opt) => opt.setName("clear_requirements").setDescription("Remove required role, bonus role and account age")))
+    .addSubcommand((sub) => sub.setName("pause").setDescription("Pause a giveaway: the timer stops and nobody can join.")
+      .addStringOption((opt) => opt.setName("giveaway_id").setDescription("Giveaway ID or message ID").setRequired(true)))
+    .addSubcommand((sub) => sub.setName("resume").setDescription("Resume a paused giveaway.")
+      .addStringOption((opt) => opt.setName("giveaway_id").setDescription("Giveaway ID or message ID").setRequired(true)))
+    .addSubcommand((sub) => sub.setName("delete").setDescription("Delete a giveaway and its message completely.")
+      .addStringOption((opt) => opt.setName("giveaway_id").setDescription("Giveaway ID or message ID").setRequired(true)))
+    .addSubcommand((sub) => sub.setName("entries").setDescription("Show who joined a giveaway.")
+      .addStringOption((opt) => opt.setName("giveaway_id").setDescription("Giveaway ID or message ID").setRequired(true)))
+    .addSubcommand((sub) => sub.setName("list").setDescription("List all running giveaways.")),
+
+  new SlashCommandBuilder()
     .setName("help")
     .setDescription("Show Beacon commands and quick actions."),
 
@@ -3784,12 +5045,14 @@ const commands = [
 ].map((cmd) => cmd.toJSON());
 
 async function syncGuildCommands(rest, guildId) {
-  await rest.put(Routes.applicationGuildCommands(CLIENT_ID, guildId), { body: commands });
+  await rest.put(Routes.applicationGuildCommands(client.application.id, guildId), { body: commands });
   console.log(`[commands] Synced ${commands.length} guild slash commands for ${guildId}`);
 }
 
+const COMMAND_GUILD_IDS = ["1583864425776021664", "1579477686290481242"];
+
 async function syncCachedGuildCommands(rest) {
-  for (const guildId of client.guilds.cache.keys()) {
+  for (const guildId of new Set([...COMMAND_GUILD_IDS, ...client.guilds.cache.keys()])) {
     try {
       await syncGuildCommands(rest, guildId);
     } catch (err) {
@@ -3800,7 +5063,7 @@ async function syncCachedGuildCommands(rest) {
 
 async function registerCommands() {
   const rest = new REST({ version: "10" }).setToken(TOKEN);
-  await rest.put(Routes.applicationCommands(CLIENT_ID), { body: [] });
+  await rest.put(Routes.applicationCommands(client.application.id), { body: [] });
   console.log("[commands] Cleared global slash commands; using immediate guild commands");
   await syncCachedGuildCommands(rest);
 }
@@ -3833,6 +5096,8 @@ client.once("clientReady", async () => {
 
   startStatsSync();
   startTicketConfigSync();
+  scheduleExistingGiveaways();
+  scheduleExistingTasks();
 
   try {
     await registerCommands();
@@ -3914,8 +5179,12 @@ function debounceMemberSync() {
   }, 2000);
 }
 
+client.on("messageReactionAdd", (reaction) => handleStarboardReaction(reaction).catch((err) => console.error(`[starboard] ${err.message}`)));
+client.on("messageReactionRemove", (reaction) => handleStarboardReaction(reaction).catch((err) => console.error(`[starboard] ${err.message}`)));
+
 client.on("guildMemberAdd", async (member) => {
   const data = guildData(member.guild.id);
+  if (await handleAntiraidJoin(member, data).catch(() => false)) return;
   data.stats.joinsWeek += 1;
   data.members[member.id] = {
     joinedAt: new Date().toISOString(),
@@ -3963,6 +5232,7 @@ client.on("messageCreate", async (message) => {
 
   const data = guildData(message.guild.id);
   if (await handleHoneypotMessage(message, data)) return;
+  await handleAfkMessage(message, data).catch(() => null);
   await refreshStickiesForChannel(message.guild, message.channel.id);
   if (data.settings.automodEnabled) {
     const channelScope = !data.settings.automodChannels.length || data.settings.automodChannels.includes(message.channel.id);
@@ -4106,6 +5376,29 @@ async function handleCommand(interaction) {
   if (command === "timeout") return timeoutCommand(interaction);
   if (command === "unban") return unbanCommand(interaction);
   if (command === "unban-id") return unbanIdCommand(interaction);
+  if (command === "kick") return kickCommand(interaction);
+  if (command === "untimeout") return untimeoutCommand(interaction);
+  if (command === "warn") return warnCommand(interaction, data);
+  if (command === "warnings") return warningsCommand(interaction, data);
+  if (command === "warn-clear") return warnClearCommand(interaction, data);
+  if (command === "lock") return lockCommand(interaction, true);
+  if (command === "unlock") return lockCommand(interaction, false);
+  if (command === "slowmode") return slowmodeCommand(interaction);
+  if (command === "giveaway") return giveawayCommand(interaction, data);
+  if (command === "say") return sayCommand(interaction);
+  if (command === "tempban") return tempbanCommand(interaction);
+  if (command === "softban") return softbanCommand(interaction);
+  if (command === "warn-config") return warnConfigCommand(interaction, data);
+  if (command === "userinfo") return userInfoCommand(interaction);
+  if (command === "avatar") return avatarCommand(interaction);
+  if (command === "roleinfo") return roleInfoCommand(interaction);
+  if (command === "remind") return remindCommand(interaction, data);
+  if (command === "afk") return afkCommand(interaction, data);
+  if (command === "suggest") return suggestCommand(interaction, data);
+  if (command === "suggestion") return suggestionCommand(interaction, data);
+  if (command === "starboard") return starboardCommand(interaction, data);
+  if (command === "verify") return verifyCommand(interaction, data);
+  if (command === "antiraid") return antiraidCommand(interaction, data);
   if (command === "help") return sendHelp(interaction);
   if (command === "badges") return badges(interaction);
   if (command === "quickstart") return quickStart(interaction, data);
@@ -4190,9 +5483,36 @@ const helpPages = [
       ["/purge", "Clean recent messages with filters."],
       ["/ban / /ban-id", "Ban members or pre-ban a Discord user ID after a V2 confirmation."],
       ["/unban / /unban-id", "Unban by user or Discord user ID after a V2 confirmation."],
+      ["/kick / /untimeout", "Kick members or lift a timeout early after a V2 confirmation."],
+      ["/warn / /warnings / /warn-clear", "Warn members, view their history and remove warnings."],
+      ["/lock / /unlock / /slowmode", "Lock channels during raids or slow down busy chats."],
+      ["/say", "Let Beacon send a message in any channel (logged, no pings unless enabled)."],
+      ["/giveaway", "Start, edit, pause, resume, end, reroll, cancel, delete and list giveaways with requirements and bonus entries."],
       ["/emoji-steal / bulk", "Copy custom emojis with a confirmation step."],
       ["/honeypot-setup / /honeypot-configure / /honeypot-disable", "Protect a channel from spam and raid bots with configurable moderation."],
       ["/dmca-info", "Show the official domain-verification guidance; no automatic takedown claims are made."],
+    ],
+  },
+  {
+    title: "Advanced moderation",
+    description: "Stronger tools for keeping your server safe.",
+    commands: [
+      ["/tempban", "Ban for a set time; Beacon unbans automatically, even after a restart."],
+      ["/softban", "Remove a member and wipe their recent messages; they can rejoin."],
+      ["/warn-config", "Automatic timeout, kick or ban when members collect warnings."],
+      ["/antiraid", "Detect join waves, raise the verification level and handle raid joiners."],
+      ["/verify", "Button verification panel with optional minimum account age."],
+    ],
+  },
+  {
+    title: "Engagement",
+    description: "Fun and useful tools for your members.",
+    commands: [
+      ["/suggest / /suggestion", "Members post ideas with up/down votes; staff approve, deny or consider them."],
+      ["/starboard", "Popular messages get highlighted in a starboard channel."],
+      ["/remind", "Personal reminders via DM or in the channel."],
+      ["/afk", "Set an AFK status; Beacon replies when someone pings you."],
+      ["/userinfo / /avatar / /roleinfo", "Look up users, avatars and roles."],
     ],
   },
 ];
@@ -5059,6 +6379,21 @@ async function handleButton(interaction) {
 
   if (interaction.customId.startsWith("mod_action_cancel:")) {
     await cancelModerationAction(interaction, interaction.customId.split(":")[1]);
+    return;
+  }
+
+  if (interaction.customId === "beacon_verify") {
+    await handleVerifyButton(interaction, data);
+    return;
+  }
+
+  if (interaction.customId.startsWith("suggest_vote:")) {
+    await handleSuggestionVote(interaction, data);
+    return;
+  }
+
+  if (interaction.customId.startsWith("giveaway_join:")) {
+    await handleGiveawayJoin(interaction, data);
     return;
   }
 
